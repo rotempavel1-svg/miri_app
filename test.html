@@ -38,7 +38,7 @@ pre { direction: ltr; text-align: left; font-size: 13px; line-height: 1.4; backg
 </aside>
 <script>
 const phone = document.getElementById('phone'), log = document.getElementById('log');
-const demo = () => phone.contentWindow.eval('demo');
+const demo = () => phone.contentWindow.demo;
 const act = {
   wifi: on => demo().connected = !on, power: on => demo().power(!on), fast: on => demo().setSpeed(on ? 20 : 1),
   w0: on => demo().wire(0, on), w1: on => demo().wire(1, on), w2: on => demo().wire(2, on),
@@ -52,7 +52,7 @@ document.querySelector('.keys').addEventListener('click', e => {
 });
 setInterval(() => {
   let d; try { d = demo(); } catch (e) { return; }
-  if (!d.w) return;
+  if (!d || !d.w) return;
   d.where().forEach((mm, a) => document.getElementById('p' + a).textContent = mm.toFixed(1) + ' mm');
   const text = d.log.filter(l => l !== '> ?' && l !== '> K').slice(-60).join('\n');
   if (log.textContent !== text) { log.textContent = text; log.scrollTop = log.scrollHeight; }

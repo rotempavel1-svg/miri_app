@@ -1,6 +1,6 @@
 // מחבר את המסך לבמה המדומה: הקוד האמיתי של הבקר, מהודר לדפדפן (sim/).
 // הדף test.html לוחץ על demo.* כדי ליצור ניתוקים ותקלות.
-const demo = {
+const demo = window.demo = {
   delay: 40,            // השהיה של הרשת לכל כיוון, באלפיות שנייה. ניחוש
   connected: true, powered: true, speed: 1, log: [], onlog: null, cut: [0, 0, 0],
   async power(on) {
