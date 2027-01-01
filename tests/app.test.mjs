@@ -17,11 +17,19 @@ async function open(size = { width: 393, height: 659 }) {
   const c = await browser.newContext({ viewport: size, hasTouch: true }); const p = await c.newPage();
   p.on('pageerror', e => errors.push(String(e)));
   await p.goto(url); await p.waitForFunction(() => state === 'IDLE' && shown === 'main' && now() - shownAt > 400);
-  p.tap2 = id => p.evaluate(id => { const b = document.getElementById(id); b.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })); }, id);
+  const cdp = await c.newCDPSession(p), at = async id => { const r = await p.evaluate(id => { const r = document.getElementById(id).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }, id); return { x: r[0], y: r[1], id: 1 }; };
+  const touch = (type, touchPoints) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints });
+  p.down = async id => touch('touchStart', [await at(id)]);
+  p.move = (x, y) => touch('touchMove', [{ x, y, id: 1 }]);
+  p.up = () => touch('touchEnd', []);
+  p.cancel = () => touch('touchCancel', []);
+  p.second = async (a, b) => touch('touchStart', [await at(a), { ...await at(b), id: 2 }]);
+  p.tap2 = async id => { await p.down(id); await p.waitForTimeout(40); await p.up(); };
+  p.hold = async (id, ms) => { await p.down(id); await p.waitForTimeout(ms); await p.up(); await p.idle(); };
   p.where = () => p.evaluate(() => demo.where());
   p.text = id => p.evaluate(id => document.getElementById(id).innerText.replace(/\s+/g, ' ').trim(), id);
   p.screen = () => p.evaluate(() => shown);
-  p.idle = (ms = 60000) => p.waitForFunction(() => state === 'IDLE' && !busy() && now() > restUntil && !active, null, { timeout: ms });
+  p.idle = (ms = 60000) => p.waitForFunction(() => state === 'IDLE' && !busy(), null, { timeout: ms });
   p.speed = n => p.evaluate(n => demo.setSpeed(n), n);
   return p;
 }
@@ -40,63 +48,71 @@ const show = a => a.map(v => v.toFixed(2)).join(' ');
   }
   T('שמונה ריבועים ממלאים את המסך, והכתב נכנס', all, note);
 }
-{ // ----- כיוונים, מרחק וזמן -----
+{ // ----- לוחצים וזה זז, עוזבים וזה עוצר -----
   const p = await open(); let ok = true, note = '';
-  let t = Date.now(); await p.tap2('right'); await p.waitForTimeout(300);
-  const label = await p.text('right'), other = await p.evaluate(() => document.getElementById('up').className);
-  await p.idle(); t = (Date.now() - t) / 1000; const a = await p.where();
-  T('לחיצה אחת ימינה במהירות אמיתית: 5 מ"מ', near(a, [5, 0, 0]) && label === 'עצירה' && other === 'off', `${show(a)}, ${t.toFixed(1)} שניות כולל מנוחה`);
-  await p.speed(20); let want = [5, 0, 0];
-  for (const [id, x, d] of [['left', 0, -5], ['up', 2, 5], ['down', 2, -5], ['far', 1, -5], ['near', 1, 5]]) { await p.tap2(id); await p.waitForTimeout(150); await p.idle(); want[x] += d; const w = await p.where(); ok &&= near(w, want); note += `${id} ${show(w)}; `; }
-  T('שאר הכיוונים: הציר והצד הנכונים', ok, note);
+  await p.down('right'); await p.waitForTimeout(3400); const a = await p.where(), other = await p.evaluate(() => [document.getElementById('up').className, document.getElementById('right').className]); await p.waitForTimeout(3400); const b = await p.where(); await p.up(); await p.waitForTimeout(250); const c = await p.where(); await p.waitForTimeout(1500); const d = await p.where();
+  T('לחיצה רצופה ימינה: זז כל הזמן, ונעצר כשעוזבים', a[0] > 0.8 && b[0] - a[0] > 0.9 && near(c, d, 0.001) && c[0] - b[0] < 0.1 && other[0] === 'off' && other[1] === '', `אחרי 3.4 שניות ${a[0].toFixed(2)}, אחרי 6.8 ${b[0].toFixed(2)}, ואחרי העזיבה עוד ${(d[0] - b[0]).toFixed(3)} מ"מ`);
+  let worst = 0; for (const id of ['left', 'up', 'down', 'far', 'near']) { const x = { left: 0, up: 2, down: 2, far: 1, near: 1 }[id], sign = { left: -1, up: 1, down: -1, far: -1, near: 1 }[id], s = await p.where(); await p.down(id); await p.waitForTimeout(2200); const m = await p.where(); await p.up(); await p.waitForTimeout(200); const e = await p.where(); await p.waitForTimeout(700); const f = await p.where();
+    ok &&= (m[x] - s[x]) * sign > 0.3 && near(e, f, 0.001) && s.every((v, i) => i === x || Math.abs(v - f[i]) < 0.001); worst = Math.max(worst, Math.abs(f[x] - m[x])); note += `${id} ${((f[x] - s[x])).toFixed(2)}; `; }
+  T('שאר הכיוונים: הציר והצד הנכונים, ונעצר כשעוזבים', ok && worst < 0.1, `${note}אחרי העזיבה עוד ${worst.toFixed(3)} מ"מ לכל היותר`);
+  const s = await p.where(); for (let i = 0; i < 10; i++) { await p.tap2('right'); await p.waitForTimeout(120); } await p.waitForTimeout(600); const e = await p.where();
+  T('עשר נגיעות קצרות: כמעט לא זז, ולא מצטבר', e[0] - s[0] < 0.5, `${(e[0] - s[0]).toFixed(3)} מ"מ`);
   await p.context().close();
 }
-{ // ----- עצירה -----
+{ // ----- לחיצה ארוכה -----
+  const p = await open(); await p.speed(20);
+  await p.evaluate(() => demo.place(-30, 0, 0)); await p.waitForTimeout(1200); await p.down('right'); await p.waitForTimeout(6000); const a = await p.where(); await p.up(); await p.waitForTimeout(600); const b = await p.where(); await p.waitForTimeout(600);
+  T('לחיצה ארוכה ממשיכה מעבר ל-10 מ"מ', a[0] + 30 > 20 && near(b, await p.where(), 0.001), `זז ${(a[0] + 30).toFixed(1)} מ"מ בלחיצה אחת`);
+  await p.down('near'); await p.waitForTimeout(4000); const c = await p.where(), t = await p.text('near'); await p.waitForTimeout(1500); const d = await p.where(); await p.up(); await p.idle();
+  T('"קרוב" נעצר אחרי 5 מ"מ גם אם ממשיכים ללחוץ', near(c, [b[0], 5, 0], 0.02) && near(c, d, 0.001) && t.includes('לעזוב וללחוץ שוב'), `${c[1].toFixed(2)} מ"מ. ${t}`);
+  await p.down('near'); await p.waitForTimeout(3500); const e = await p.where(); await p.up(); await p.idle(); T('ואחרי שעוזבים ולוחצים שוב, ממשיך', near(e, [b[0], 10, 0], 0.03), show(e));
+  await p.context().close();
+}
+{ // ----- נגיעות לא רגילות -----
   const p = await open();
-  for (const [id, by] of [['right', 'right'], ['up', 'left'], ['near', 'reset']]) {
-    await p.tap2(id); await p.waitForTimeout(2000); const a = await p.where(); await p.tap2(by); await p.waitForTimeout(250); const b = await p.where(); await p.waitForTimeout(1500); const c = await p.where();
-    T(`באמצע "${id}", לחיצה על "${by}" עוצרת ולא עושה דבר נוסף`, near(b, c, 0.001) && near(a, b, 0.12) && await p.screen() === 'main', `עוד ${Math.max(...a.map((v, i) => Math.abs(b[i] - v))).toFixed(3)} מ"מ`);
-  }
-  let s = await p.where(); await p.tap2('right'); await p.waitForTimeout(120); await p.tap2('right'); await p.waitForTimeout(2500); let e = await p.where();
-  T('לחיצה כפולה מהירה לא מבטלת את התנועה', e[0] - s[0] > 0.3, `${(e[0] - s[0]).toFixed(2)} מ"מ`);
-  await p.speed(20); await p.waitForFunction(() => state === 'IDLE'); s = await p.where(); for (let i = 0; i < 3; i++) { await p.tap2('right'); await p.waitForTimeout(150); } await p.waitForTimeout(1500); e = await p.where();
-  T('לחיצת עצירה שהגיעה רגע אחרי הסוף לא מתחילה תנועה חדשה', near(s, e, 0.001));
+  await p.down('right'); await p.waitForTimeout(1200); await p.move(60, 60); const a = await p.where(); await p.waitForTimeout(1500); const b = await p.where(); await p.up(); await p.waitForTimeout(200); const c = await p.where(); await p.waitForTimeout(800);
+  T('העט מחליק לריבוע אחר בלי להתרומם: אותו כיוון ממשיך, ונעצר כשעוזבים', b[0] - a[0] > 0.3 && near(c, await p.where(), 0.001) && Math.abs(c[1]) + Math.abs(c[2]) < 0.001);
+  await p.down('right'); await p.waitForTimeout(1200); await p.cancel(); await p.waitForTimeout(200); const d = await p.where(); await p.waitForTimeout(1000); T('הטלפון מבטל את הנגיעה: נעצר', near(d, await p.where(), 0.001));
+  await p.down('right'); await p.waitForTimeout(1200); await p.second('right', 'up'); await p.waitForTimeout(200); const e = await p.where(); await p.waitForTimeout(1000); T('נגיעה שנייה בזמן תנועה: נעצר, ולא ממשיך עד לחיצה חדשה', near(e, await p.where(), 0.001)); await p.up();
+  await p.down('left'); await p.waitForTimeout(1500); await p.evaluate(() => dispatchEvent(new Event('blur'))); await p.waitForTimeout(200); const f = await p.where(); await p.waitForTimeout(1000); T('הדף מאבד את המיקוד: נעצר', near(f, await p.where(), 0.001)); await p.up();
+  await p.down('left'); await p.waitForTimeout(1000); await p.up(); await p.down('up'); await p.waitForTimeout(1500); const g = await p.where(); await p.up(); T('מעבר מיד מכיוון לכיוון עובד', g[2] - f[2] > 0.2, `${(g[2] - f[2]).toFixed(2)} מ"מ`);
   await p.context().close();
 }
 { // ----- קצה -----
-  const p = await open(); await p.evaluate(() => demo.place(31, 31, 31)); await p.waitForTimeout(1300); await p.speed(20); let ok = true, note = '';
-  for (const id of ['right', 'near', 'up']) { await p.tap2(id); await p.waitForTimeout(200); await p.idle(); await p.waitForTimeout(200); ok &&= (await p.text(id)).includes('זה הקצה'); }
-  let w = await p.where(); for (const id of ['right', 'near', 'up']) { await p.tap2(id); await p.waitForTimeout(400); } const w2 = await p.where();
+  const p = await open(); await p.evaluate(() => demo.place(31, 31, 31)); await p.waitForTimeout(1300); await p.speed(20); let ok = true;
+  for (const id of ['right', 'near', 'up']) { await p.hold(id, 2000); ok &&= (await p.text(id)).includes('זה הקצה'); }
+  let w = await p.where(); for (const id of ['right', 'near', 'up']) await p.hold(id, 500); const w2 = await p.where();
   T('בקצה הריבוע אומר "זה הקצה", ולחיצות נוספות לא עושות כלום', ok && near(w, [34, 34, 34]) && near(w, w2, 0.001), show(w));
-  await p.tap2('left'); await p.waitForTimeout(150); await p.idle(); w = await p.where(); T('ומהקצה אפשר לחזור', near(w, [29, 34, 34]), show(w));
+  await p.hold('left', 800); w = await p.where(); T('ומהקצה אפשר לחזור', w[0] < 33 && near(w, [w[0], 34, 34]), show(w));
   await p.context().close();
 }
 { // ----- ניתוק -----
-  const p = await open(); await p.tap2('right'); await p.waitForTimeout(3000);
+  const p = await open(); await p.down('right'); await p.waitForTimeout(3000);
   const a = await p.where(); await p.evaluate(() => demo.connected = false); await p.waitForTimeout(1500); const b = await p.where(); await p.waitForTimeout(2000); const c = await p.where();
-  T('ה-WiFi נופל באמצע תנועה: הבמה עוצרת לבד', near(b, c, 0.001) && b[0] - a[0] < 0.4, `עוד ${(b[0] - a[0]).toFixed(2)} מ"מ`);
+  T('ה-WiFi נופל תוך כדי לחיצה: הבמה עוצרת לבד', near(b, c, 0.001) && b[0] - a[0] < 0.4, `עוד ${(b[0] - a[0]).toFixed(2)} מ"מ`);
   T('והמסך אומר "אין חיבור"', await p.screen() === 'lost', await p.text('lost'));
   await p.evaluate(() => demo.connected = true); await p.waitForTimeout(1500); const d = await p.where();
-  T('החיבור חוזר: שמונת הריבועים חוזרים ושום דבר לא זז לבד', await p.screen() === 'main' && near(c, d, 0.001));
-  await p.tap2('left'); await p.waitForTimeout(1500); const e = await p.where(); T('ואפשר להמשיך', e[0] < d[0] - 0.1);
-  await p.tap2('left'); await p.idle();
-  for (let i = 0; i < 6; i++) { await p.evaluate(() => demo.connected = false); await p.tap2('up'); await p.waitForTimeout(700); await p.evaluate(() => demo.connected = true); await p.waitForTimeout(2600); }
-  await p.idle(); const f = await p.where(); await p.waitForTimeout(1500); T('לחיצות שהלכו לאיבוד ברשת לא מתבצעות אחר כך', near(e, f, 0.2) && near(f, await p.where(), 0.001), show(f));
+  T('החיבור חוזר והיא עדיין לוחצת: לא זז לבד, רק בלחיצה חדשה', await p.screen() === 'main' && near(c, d, 0.001)); await p.up();
+  await p.hold('left', 1500); const e = await p.where(); T('ואפשר להמשיך', e[0] < d[0] - 0.1);
+  await p.down('right'); await p.waitForTimeout(1000); await p.evaluate(() => demo.connected = false); await p.up(); const u = await p.where(); await p.waitForTimeout(1400); const v = await p.where(); await p.evaluate(() => demo.connected = true); await p.waitForTimeout(2500);
+  T('עזבה בדיוק כשהרשת נפלה: נעצר בתוך שנייה ולא ממשיך', v[0] - u[0] < 0.4 && near(v, await p.where(), 0.001), `עוד ${(v[0] - u[0]).toFixed(2)} מ"מ`);
+  for (let i = 0; i < 5; i++) { await p.evaluate(() => demo.connected = false); await p.tap2('up'); await p.waitForTimeout(700); await p.evaluate(() => demo.connected = true); await p.waitForTimeout(1500); }
+  const f = await p.where(); await p.waitForTimeout(1500); T('לחיצות שהלכו לאיבוד ברשת לא מתבצעות אחר כך', near(v, f, 0.05) && near(f, await p.where(), 0.001), show(f));
   await p.context().close();
 }
 { // ----- חוט קרוע -----
-  const p = await open(); await p.tap2('right'); await p.waitForTimeout(1500); await p.evaluate(() => demo.wire(0, true)); await p.waitForTimeout(600);
+  const p = await open(); await p.down('right'); await p.waitForTimeout(1500); await p.evaluate(() => demo.wire(0, true)); await p.waitForTimeout(600);
   const a = await p.where(), s = await p.screen(), t = await p.text('fault'); await p.waitForTimeout(800);
   T('חוט של מתג נקרע באמצע תנועה: עוצר ומסביר', s === 'fault' && near(a, await p.where(), 0.001), t);
-  await p.tap2('ok'); await p.waitForTimeout(1200); const r = await p.text('right'), u = await p.text('up');
+  await p.up(); await p.tap2('ok'); await p.waitForTimeout(1200); const r = await p.text('right'), u = await p.text('up');
   T('אחרי "הבנתי": הציר הזה צריך איפוס, השאר עובדים', r.includes('צריך איפוס') && u === 'למעלה', `${r} / ${u}`);
-  await p.tap2('right'); await p.waitForTimeout(500); T('ולחיצה על ציר שלא אופס לא מזיזה', near(a, await p.where(), 0.001));
+  await p.hold('right', 800); T('ולחיצה על ציר שלא אופס לא מזיזה', near(a, await p.where(), 0.001));
   await p.speed(20); await p.tap2('reset'); await p.waitForTimeout(500); await p.tap2('go'); await p.waitForFunction(() => shown === 'fault', null, { timeout: 60000 }); T('איפוס עם חוט קרוע: נגמר בהודעת תקלה', true);
   await p.context().close();
 }
 { // ----- הפסקת חשמל ואיפוס -----
-  const p = await open(); await p.evaluate(() => demo.place(12, -7, 5)); await p.waitForTimeout(1200); await p.tap2('up'); await p.waitForTimeout(1500);
-  await p.evaluate(() => demo.power(false)); await p.waitForTimeout(3200); const l = await p.screen(); await p.evaluate(() => demo.power(true)); await p.waitForTimeout(1500);
+  const p = await open(); await p.evaluate(() => demo.place(12, -7, 5)); await p.waitForTimeout(1200); await p.down('up'); await p.waitForTimeout(1500);
+  await p.evaluate(() => demo.power(false)); await p.waitForTimeout(3200); const l = await p.screen(); await p.evaluate(() => demo.power(true)); await p.waitForTimeout(1500); await p.up();
   const t = await p.text('left'); T('החשמל נפל באמצע תנועה: אין חיבור, ואחר כך צריך איפוס', l === 'lost' && t.includes('צריך איפוס'), t);
   await p.tap2('reset'); await p.waitForTimeout(100); await p.tap2('cancel'); await p.waitForTimeout(500);
   T('איפוס שואל קודם, ולחיצה כפולה לא נוגעת בכפתור הבא', await p.screen() === 'ask', await p.text('ask'));
@@ -121,31 +137,36 @@ const show = a => a.map(v => v.toFixed(2)).join(' ');
   await p.context().close();
 }
 { // ----- יציאה -----
-  const p = await open(); await p.evaluate(() => window.close = () => {}); await p.tap2('right'); await p.waitForTimeout(1500); await p.tap2('exit'); await p.waitForTimeout(500); const a = await p.where(); await p.waitForTimeout(1500);
-  T('יציאה באמצע תנועה עוצרת קודם', near(a, await p.where(), 0.001) && await p.screen() === 'closed', await p.text('closed'));
+  const p = await open(); await p.evaluate(() => window.close = () => {}); await p.down('right'); await p.waitForTimeout(1500); await p.up(); await p.tap2('exit'); await p.waitForTimeout(500); const a = await p.where(); await p.waitForTimeout(1500);
+  T('יציאה מיד אחרי תנועה: הבמה עומדת', near(a, await p.where(), 0.001) && await p.screen() === 'closed', await p.text('closed'));
   const n = await p.evaluate(() => demo.log.length); await p.waitForTimeout(2500); T('ואחרי היציאה לא נשלח כלום', n === await p.evaluate(() => demo.log.length));
   await p.tap2('again'); await p.waitForTimeout(600); T('לחזור', await p.screen() === 'main'); await p.waitForTimeout(900);
-  await p.tap2('left'); await p.waitForTimeout(1500); await p.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }); await p.waitForTimeout(300); const b = await p.where(); await p.waitForTimeout(1500);
+  await p.down('left'); await p.waitForTimeout(1500); await p.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }); await p.waitForTimeout(300); const b = await p.where(); await p.waitForTimeout(1500);
   T('מעבר לאפליקציה אחרת באמצע תנועה עוצר מיד', near(b, await p.where(), 0.001));
   await p.context().close();
 }
-{ // ----- לחיצות אקראיות, עם תקלות. בכל רגע שהבמה זזה ויש חיבור, יש עצירה על המסך -----
+{ // ----- לחיצות אקראיות עם תקלות. הבמה זזה רק כשמישהו לוחץ, או באיפוס עם עצירה על המסך -----
   const p = await open(); await p.speed(8);
   const r = await p.evaluate(async () => {
-    window.close = () => {}; let seed = 11; const R = n => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) % n; }; const wait = ms => new Promise(k => setTimeout(k, ms));
-    let last = demo.where(), since = 0, worst = 0, taps = 0, moved = 0, two = 0;
-    const eye = setInterval(() => { const w = demo.where(), d = w.map((v, i) => Math.abs(v - last[i])); last = w; const go = d.some(v => v > 1e-4); if (go) moved++; if (d.filter(v => v > 1e-4).length > 1) two++;
-      const stop = shown === 'running' || (shown === 'main' && document.querySelector('#main .stop')); if (go && demo.connected && !isLost() && !stop && shown !== 'closed') { since = since || now(); worst = Math.max(worst, now() - since); } else since = 0; }, 25);
-    for (let i = 0; i < 420; i++) {
-      const s = document.querySelector('.screen:not([hidden])'), b = s.querySelectorAll('button'); b[R(b.length)].dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })); taps++;
-      const k = R(40); if (k === 0) demo.connected = false; else if (k < 8) demo.connected = true; if (k === 9) demo.wire(R(3), true); else if (k < 24) for (let a = 0; a < 3; a++) demo.wire(a, false); if (i % 12 === 0 && demo.powered && !demo.cut.some(c => c)) demo.place(R(60) - 30, R(60) - 30, R(56) - 28);   // שלא ייתקע ב"צריך איפוס"
-      if (k === 30) { await demo.power(false); await wait(300); await demo.power(true); last = demo.where(); }
-      await wait([60, 400, 900, 1500][R(4)]);
+    window.close = () => {}; let seed = 11; const wait = ms => new Promise(k => setTimeout(k, ms));
+    const R = n => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) % n; };
+    const ev = (b, type) => b.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 5, pointerType: 'touch' }));
+    let last = demo.where(), finger = false, freeAt = now(), cutAt = 0, free = 0, freeCut = 0, moved = 0, two = 0, near0 = null, nearMax = 0, presses = 0;
+    const eye = setInterval(() => { const w = demo.where(), d = w.map((v, i) => Math.abs(v - last[i])), go = d.filter(v => v > 1e-4).length; if (near0 !== null) nearMax = Math.max(nearMax, w[1] - near0); last = w; if (!go) return; moved++; if (go > 1) two++;
+      if (finger || shown === 'running' || job === 'home' || shown === 'lost' && job === 'home') return;
+      const late = now() - freeAt; if (now() - cutAt < 3500) freeCut = Math.max(freeCut, late); else free = Math.max(free, late); }, 20);
+    for (let i = 0; i < 250; i++) {
+      const s = document.querySelector('.screen:not([hidden])'), q = s.querySelectorAll('button'), b = q[R(q.length)];
+      if (b.id === 'near') near0 = demo.where()[1]; finger = true; presses++; ev(b, 'pointerdown');
+      const k = R(40); if (k === 0) { demo.connected = false; cutAt = now(); } else if (k < 8 && !demo.connected) { demo.connected = true; cutAt = now(); } if (k === 9) demo.wire(R(3), true); else if (k < 24) for (let a = 0; a < 3; a++) demo.wire(a, false); if (k === 30) { cutAt = now(); await demo.power(false); await wait(300); await demo.power(true); last = demo.where(); }
+      if (!demo.connected) cutAt = now();
+      await wait([30, 300, 900, 2500][R(4)]); ev(b, R(5) ? 'pointerup' : 'pointercancel'); finger = false; freeAt = now(); await wait([20, 150, 500][R(3)]); near0 = null;
+      if (i % 12 === 0 && demo.powered && !demo.cut.some(c => c)) { await wait(300); demo.place(R(60) - 30, R(60) - 30, R(56) - 28); last = demo.where(); }   // שלא ייתקע ב"צריך איפוס"
     }
-    demo.connected = true; for (let a = 0; a < 3; a++) demo.wire(a, false); if (out) press('again'); await wait(1500); if (busy()) press(shown === 'running' ? 'halt' : 'up'); await wait(1500); clearInterval(eye);
-    return { taps, moved, two, worst: Math.round(worst), busy: !!busy(), at: [shown, state, job, waiting > 0, stopping, mine] };
+    demo.connected = true; for (let a = 0; a < 3; a++) demo.wire(a, false); await wait(1500); if (out) press('again'); if (busy()) press('halt'); await wait(1500); clearInterval(eye);
+    return { presses, moved, two, free: Math.round(free), freeCut: Math.round(freeCut), nearMax, busy: !!busy(), at: [shown, state, job, waiting > 0, stopping, mine] };
   });
-  T('420 לחיצות אקראיות עם ניתוקים, חוטים קרועים והפסקות חשמל', r.worst < 400 && !r.busy && r.moved > 1500, `הכי הרבה זמן שהבמה זזה בלי עצירה על המסך: ${r.worst} אלפיות שנייה. דגימות בתנועה: ${r.moved}. בסוף: ${r.at}`);
+  T('250 לחיצות אקראיות עם ניתוקים, חוטים קרועים והפסקות חשמל', r.free < 300 && r.freeCut < 1400 && r.nearMax < 5.05 && !r.busy && r.moved > 1500, `הכי הרבה זמן שזז אחרי שעזבו: ${r.free} אלפיות שנייה, ועם ניתוק ${r.freeCut}. הכי הרבה אליה בלחיצה אחת: ${r.nearMax.toFixed(2)} מ"מ. דגימות בתנועה: ${r.moved}. בסוף: ${r.at}`);
   await p.context().close();
 }
 T('אין שגיאות בדף', errors.length === 0, errors.slice(0, 3).join(' '));

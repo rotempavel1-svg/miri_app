@@ -20,6 +20,7 @@ body { font-family: -apple-system, system-ui, "Segoe UI", Arial, sans-serif; fon
 button { font: inherit; color: inherit; border: 0; border-radius: 10px; padding: 0; min-width: 0; min-height: 0; touch-action: none; cursor: pointer;
   container-type: size; display: grid; place-items: center; overflow: hidden; }
 button:focus-visible { outline: 6px solid #fff; outline-offset: -12px; }
+button * { pointer-events: none; }
 button span { display: block; text-align: center; line-height: 1.1; font-size: min(25cqw, 46cqh); }
 button small { display: block; font-size: min(13.5cqw, 20cqh); font-weight: 700; line-height: 1.15; margin-top: .15em; }
 
@@ -84,28 +85,25 @@ button small { display: block; font-size: min(13.5cqw, 20cqh); font-weight: 700;
 </section>
 
 <script>
-// ===== מה שאולי תרצה לשנות =====
-const STEP_MM = 5;              // כמה זזים בלחיצה אחת. לחיצה נוספת עוצרת קודם. הבקר לא מרשה יותר מ-5 אליה ו-10 לשאר
-const MM_SECONDS = 3.4;         // כמה זמן לוקח מילימטר
-
-// ===== מכאן אין צורך לגעת =====
+// הבמה זזה כל עוד לוחצים על ריבוע, ונעצרת ברגע שעוזבים.
 // הפקודות והתשובות: claude/v4/app-protocol.md
+const MM_SECONDS = 3.4;         // כמה זמן לוקח מילימטר
+const MOST = 10, CLOSER = 5;    // הכי הרבה שהבקר מרשה בפקודה אחת. אליה פחות
 const LIMITS = { X: [-34, 34], Y: [-34, 34], Z: [-30, 34] };
 const HOME = { X: -33.5, Y: -33.5, Z: 33.5 };     // כאן הבמה נשארת אחרי איפוס
 const MOVES = { right: ['X', 1], left: ['X', -1], near: ['Y', 1], far: ['Y', -1], up: ['Z', 1], down: ['Z', -1] };
 const SENSOR = { X: 'ימינה ושמאלה', Y: 'קרוב ורחוק', Z: 'למעלה ולמטה' };
 const KEEP_EVERY = 350, ASK_EVERY = 1000, LOST_AFTER = 2600, NO_ANSWER = 2500;
-const BOUNCE = 350;             // לחיצה כפולה בטעות מיד אחרי ההתחלה לא נחשבת עצירה
-const REST = 800;               // אחרי שתנועה נגמרת: לחיצה שכוונה לעצור לא תתחיל תנועה חדשה
+const BOUNCE = 350;             // לחיצה כפולה בטעות לא נוגעת בכפתור של המסך הבא
 
 const $ = id => document.getElementById(id);
 const now = () => performance.now();
 let link = null;
 let pos = { X: null, Y: null, Z: null }, state = null;   // מה שהבמה אמרה לאחרונה. null: לא ידוע
-let active = null;              // הריבוע של התנועה הנוכחית
-let mine = false;               // אנחנו התחלנו את התנועה, ולכן אנחנו שולחים K
+let held = null;                // הריבוע שלחוץ עכשיו: { id, finger, done }. done: צריך לעזוב וללחוץ שוב
+let mine = false;               // אנחנו התחלנו את התנועה
 let waiting = 0;                // נשלחה פקודה ועוד לא הגיעה תשובה עליה
-let stopping = false, startedAt = 0, restUntil = 0;
+let stopping = false;
 let job = null;                 // 'home' בזמן איפוס, 'center' בחזרה לאמצע
 let ask = null, fault = null, out = false;
 let heardAt = now(), askedAt = 0, keptAt = 0, stoppedAt = 0, gap = false;
@@ -115,14 +113,24 @@ const busy = () => moving() || state === 'HOMING' || job;
 function send(text) { if (link) link.send(text); }
 function question() { askedAt = now(); send('?'); }
 
-function command(text, square) {
-  active = square; mine = true; waiting = startedAt = keptAt = now(); stopping = false;
+function command(text) {
+  mine = true; waiting = keptAt = now(); stopping = false;
   send(text); draw();
 }
 function stop() {
-  job = null; mine = false; stopping = true; stoppedAt = now();
+  held = job = null; stopping = true; stoppedAt = now();
   send('S'); draw();
 }
+// כל עוד לוחצים: כשהבמה פנויה, שולחים את הפקודה הבאה. הבקר מקבל עד 10 מ"מ בכל פעם, אז לחיצה ארוכה היא כמה פקודות ברצף.
+// אליה לא ממשיכים מעל 5 מ"מ בלי לעזוב: שם הבמה מתקרבת אל העט, והמגע לא נפסק מעצמו.
+function drive() {
+  if (!held || held.done || job || fault || out || state !== 'IDLE' || waiting || stopping) return;
+  const [a, d] = MOVES[held.id];
+  if (pos[a] === null || atEnd(held.id)) return;
+  command(a + d * (held.id === 'near' ? CLOSER : MOST));
+}
+
+function used() { if (held && held.id === 'near' && !stopping) held.done = true; }
 
 // ----- מה שהבמה אומרת -----
 function heard(line) {
@@ -132,23 +140,22 @@ function heard(line) {
     ['X', 'Y', 'Z'].forEach((a, i) => pos[a] = p[i + 1] === '?' ? null : parseFloat(p[i + 1]));
     if (p[4] !== 'IDLE') waiting = 0;
     else if (waiting) return draw();              // תשובה לשאלה ישנה, מלפני הפקודה
-    const was = state;
     state = p[4];
     if (state === 'HOMING' && !stopping) job = 'home';
-    if (state === 'IDLE') settled(was);
-  } else if (line.startsWith('GO ')) { waiting = 0; state = 'MOVING'; }
+    if (state === 'MOVING') used();
+    if (state === 'IDLE') settled();
+  } else if (line.startsWith('GO ')) { waiting = 0; state = 'MOVING'; used(); }
   else if (line.startsWith('HOMING ')) { waiting = 0; state = 'HOMING'; if (!stopping) job = 'home'; }
   else if (line.startsWith('STOPPED')) { waiting = 0; job = null; }
   else if (line.startsWith('LIMIT ')) { if (waiting) { waiting = 0; question(); } }
-  else if (line.startsWith('ERR SWITCH ') || line.startsWith('ERR NO SWITCH ')) { waiting = 0; job = null; fault = line.slice(-1); question(); }
+  else if (line.startsWith('ERR SWITCH ') || line.startsWith('ERR NO SWITCH ')) { waiting = 0; held = job = null; fault = line.slice(-1); question(); }
   else if (line.startsWith('ERR')) { waiting = 0; job = null; question(); }
-  else if (line === 'READY') { waiting = 0; job = null; mine = stopping = false; state = null; question(); }
+  else if (line === 'READY') { waiting = 0; held = job = null; mine = stopping = false; state = null; question(); }
   draw();
 }
-function settled(was) {
-  if (was && was !== 'IDLE') restUntil = now() + REST;
-  stopping = false; mine = false;
-  if (!job) return;
+function settled() {
+  stopping = mine = false;
+  if (!job) return drive();
   const known = Object.values(pos).every(v => v !== null);
   if (!known || fault) { job = null; return; }
   // האיפוס נגמר בפינה. חוזרים לאמצע, ואליה בסוף. אם היה ניתוק בדרך שואלים קודם, כי אולי מישהו כבר מחזיק את העט
@@ -157,27 +164,34 @@ function settled(was) {
   if (gap) { job = null; gap = false; ask = 'center'; return; }
   job = 'center';
   const d = Math.max(-10, Math.min(a === 'Y' ? 5 : 10, -pos[a]));
-  setTimeout(() => { if (job === 'center' && state === 'IDLE' && !waiting && !out) command(a + d.toFixed(2), null); }, 250);
+  setTimeout(() => { if (job === 'center' && state === 'IDLE' && !waiting && !out) command(a + d.toFixed(2)); }, 250);
 }
 
 // ----- לחיצות -----
-function press(id) {
-  if (now() - shownAt < BOUNCE) return;             // לחיצה כפולה לא נוגעת בכפתור של המסך הבא
+function press(id, finger) {
+  if (held) return stop();                          // נגיעה שנייה בזמן תנועה: עוצרים. להמשיך רק בלחיצה חדשה
+  if (MOVES[id]) {
+    if (foreign()) return stop();
+    held = { id, finger, done: false };
+    drive(); return draw();
+  }
+  if (now() - shownAt < BOUNCE) return;
   if (id === 'exit' || id === 'exit2') return leave();
-  if (id === 'again') { out = false; heardAt = now(); question(); return draw(); }
-  if (id === 'ok') { fault = null; restUntil = now() + REST; return draw(); }
-  if (id === 'cancel') { ask = null; restUntil = now() + REST; return draw(); }
-  if (id === 'go') { const first = ask; ask = null; gap = false; wake();
-    if (first === 'center') { job = 'center'; state = 'MOVING'; waiting = 0; question(); }
-    else { job = 'home'; command('H', null); }
-    return draw(); }
+  if (id === 'again') { out = false; heardAt = now(); question(); }
+  if (id === 'ok') fault = null;
+  if (id === 'cancel') ask = null;
+  if (id === 'reset') ask = 'home';
   if (id === 'halt') return stop();
-  if (moving()) { if (now() - startedAt > BOUNCE && !stopping) stop(); return; }   // באמצע תנועה כל המסך הוא עצירה
-  if (now() < restUntil || state !== 'IDLE') return;
-  if (id === 'reset') { ask = 'home'; restUntil = now() + REST; return draw(); }
-  const move = MOVES[id];
-  if (!move || pos[move[0]] === null || atEnd(id)) return;
-  command(move[0] + (move[1] * STEP_MM), id);
+  if (id === 'go') {
+    const first = ask; ask = null; gap = false; wake();
+    if (first === 'center') { job = 'center'; state = 'MOVING'; question(); }
+    else { job = 'home'; command('H'); }
+  }
+  draw();
+}
+function release(finger) {
+  if (!held || (finger !== undefined && held.finger !== finger)) return;
+  stop();
 }
 function leave() {
   if (moving()) stop();
@@ -189,19 +203,33 @@ document.addEventListener('pointerdown', e => {
   if (e.button) return;
   e.preventDefault(); touched = now();
   const b = e.target.closest('button');
-  if (b) press(b.id); else if (!$('main').hidden && moving()) press('gap');
+  if (!b) return held ? stop() : undefined;
+  try { b.setPointerCapture(e.pointerId); } catch (x) {}  // העט מחליק על המסך כשהבמה זזה. הלחיצה נמשכת גם מחוץ לריבוע
+  press(b.id, e.pointerId);
 });
-document.addEventListener('click', e => { const b = e.target.closest('button'); if (b && now() - touched > 1000) press(b.id); });  // מקלדת ועזרי נגישות
+document.addEventListener('pointerup', e => release(e.pointerId));
+document.addEventListener('pointercancel', e => release(e.pointerId));
+document.addEventListener('pointermove', e => { if (held && e.pointerId === held.finger && e.pointerType === 'mouse' && !e.buttons) release(); });
+document.addEventListener('touchend', e => { if (!e.touches.length) release(); });
+document.addEventListener('touchcancel', () => release());
+document.addEventListener('touchstart', e => { if (e.cancelable) e.preventDefault(); }, { passive: false });  // בלי זכוכית מגדלת ובלי סימון טקסט בלחיצה ארוכה
+addEventListener('blur', () => release());
 document.addEventListener('contextmenu', e => e.preventDefault());
+// מקלדת ועזרי נגישות. כיוון זז רק כל עוד המקש לחוץ
+document.addEventListener('keydown', e => { const b = e.target.closest && e.target.closest('button'); if (!b || e.repeat || (e.key !== ' ' && e.key !== 'Enter')) return; e.preventDefault(); touched = now(); press(b.id, 'key'); });
+document.addEventListener('keyup', () => release('key'));
+document.addEventListener('click', e => { const b = e.target.closest('button'); if (b && !MOVES[b.id] && now() - touched > 1000) press(b.id); });
 
 // ----- יציאה מהדף באמצע: עוצרים מיד, בלי לחכות שהבמה תרגיש שאין K. איפוס ממשיך -----
-function away() { if (state === 'MOVING' || waiting) stop(); gap = true; }
+function away() { if (held || state === 'MOVING' || waiting) stop(); gap = true; }
 addEventListener('pagehide', away);
 document.addEventListener('visibilitychange', () => { if (document.hidden) away(); else { heardAt = now(); question(); } });
 let lock = null;
 async function wake() { try { lock = await navigator.wakeLock.request('screen'); } catch (e) { lock = null; } }
 
 // ----- ציור -----
+// תנועה שלא התחילה כאן, למשל ממכשיר שני. אז כל ריבוע עוצר
+const foreign = () => state === 'MOVING' && !mine && !stopping && !job;
 function atEnd(id) { const [a, d] = MOVES[id]; return pos[a] !== null && (d > 0 ? pos[a] > LIMITS[a][1] - 0.02 : pos[a] < LIMITS[a][0] + 0.02); }
 function minutes(from) {
   // הדרך עד המתגים ובחזרה לאמצע. ציר שלא יודעים איפה הוא: מהצד הרחוק
@@ -242,16 +270,15 @@ function draw() {
     $('askTime').textContent = 'הבמה תזוז לבד, עד ' + minutes(ask) + ' דקות.';
     return show('ask');
   }
-  const run = moving() || now() < restUntil && active;
-  const all = run && !active;                       // תנועה שלא התחילה מכאן: כל ריבוע עוצר
+  const other = foreign();
   for (const id in label) {
-    const m = MOVES[id];
-    if (run && (id === active || all && m)) paint(id, 'stop', 'עצירה', '');
-    else if (run) paint(id, 'off', label[id], '');
-    else if (m && state === null) paint(id, 'off', label[id], '');
-    else if (m && pos[m[0]] === null) paint(id, 'off', label[id], 'צריך איפוס');
+    const m = MOVES[id], lit = held && held.id === id;
+    const off = held && !lit || m && state === null;
+    if (other && m) paint(id, 'stop', 'עצירה', '');
+    else if (m && state !== null && pos[m[0]] === null) paint(id, 'off', label[id], 'צריך איפוס');
     else if (m && atEnd(id)) paint(id, 'off', label[id], 'זה הקצה');
-    else paint(id, '', label[id], '');
+    else if (lit && held.done && state === 'IDLE') paint(id, 'off', label[id], 'לעזוב וללחוץ שוב');
+    else paint(id, off ? 'off' : '', label[id], '');
   }
   show('main');
 }
@@ -262,10 +289,11 @@ setInterval(() => {
   const t = now();
   if (waiting && t - waiting > NO_ANSWER) { waiting = 0; question(); }
   if (stopping && t - stoppedAt > 400) { stoppedAt = t; send('S'); }
-  if (mine && !stopping && !isLost() && (state === 'MOVING' || waiting) && t - keptAt >= KEEP_EVERY) { keptAt = t; send('K'); }
+  if ((held || job === 'center') && !stopping && !isLost() && (state === 'MOVING' || waiting) && t - keptAt >= KEEP_EVERY) { keptAt = t; send('K'); }
   if (t - askedAt >= ASK_EVERY && (!out || busy())) question();
-  if (active && !moving() && t > restUntil) active = null;
-  if (isLost()) { if (!wasLost) { wasLost = gap = true; waiting = 0; mine = false; stopping = false; ask = null; if (job === 'center' || state === 'MOVING') { job = null; state = null; } } }
+  if (mine && !held && !job && !stopping && state === 'MOVING') stop();      // אף אחד לא לוחץ, אבל הבמה זזה
+  drive();
+  if (isLost()) { if (!wasLost) { wasLost = gap = true; waiting = 0; held = null; mine = stopping = false; ask = null; if (job === 'center' || state === 'MOVING') { job = null; state = null; } } }
   else if (wasLost) { wasLost = false; if (!job) gap = false; }
   draw();
 }, 100);
